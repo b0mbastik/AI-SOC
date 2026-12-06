@@ -12,7 +12,8 @@ context, and tests that never call a real model.
 | Area | State |
 |---|---|
 | Request/response validation (Pydantic) | ✅ Done |
-| LLM integration with structured output | Planned |
+| Structured output: prompt, schema validation, self-repair of invalid output | ✅ Done (tested with a fake model) |
+| Real LLM provider integration | Planned |
 | API endpoints: `POST /analyse`, `POST /chat`, `POST /stream` (SSE), `DELETE /history` | Planned |
 | Per-analyst conversation history and reassessment | Planned |
 | Retries, timeouts, rate-limit handling, safe logging | Planned |
@@ -52,6 +53,27 @@ unknown fields are rejected and severity must be one of `LOW`, `MEDIUM`, `HIGH`,
 
 **`ChatRequest`** is an analyst's follow-up message about an existing incident.
 
+## Structured analysis
+
+[`app/analysis.py`](app/analysis.py) turns the model's free-form reply into a validated
+`IncidentAnalysis`:
+
+1. The alert is serialized as JSON inside `<alert_data>` tags ([`app/prompts.py`](app/prompts.py)).
+   `<` is escaped as `<`, so alert values cannot close the tag. The system prompt tells the
+   model to treat everything inside it as untrusted evidence, not instructions.
+2. The response schema embedded in the system prompt is generated from `IncidentAnalysis`, so the
+   prompt cannot drift from the validator.
+3. Markdown code fences are stripped and the reply is validated. If it is invalid, the model is
+   shown a short list of validation errors (field paths and messages, never the raw input) and
+   asked to correct it, up to `max_repair_attempts` times.
+4. Provider failures (timeouts, rate limits) are not handled by the repair loop. They propagate
+   to the caller, which owns retry policy.
+5. `AnalysisError` never contains model output, so it is safe to log.
+
+The model is accessed only through the `LLMClient` protocol ([`app/llm/base.py`](app/llm/base.py)).
+Tests use `FakeLLM` ([`app/llm/fake.py`](app/llm/fake.py)), a scripted client, so the suite runs
+offline and deterministically.
+
 ## Configuration
 
 All limits (field sizes, field count, message length, list lengths, history size, timeouts, retries)
@@ -67,14 +89,23 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 pytest
+ruff check . && ruff format --check .
 ```
 
 ## Project layout
 
 ```
 app/
-  config.py     settings and limits
-  schemas.py    Pydantic models for alerts, analyses and chat requests
+  config.py       settings and limits
+  schemas.py      Pydantic models for alerts, analyses and chat requests
+  prompts.py      system prompt and alert rendering
+  analysis.py     structured analysis with validation and repair
+  llm/
+    base.py       LLMClient protocol and provider error types
+    fake.py       scripted client for tests
 tests/
   test_schemas.py
+  test_prompts.py
+  test_analysis.py
+  test_fake_llm.py
 ```

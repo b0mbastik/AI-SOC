@@ -21,12 +21,21 @@ GOOD_ANALYSIS = {
     "category": "Suspicious authentication",
     "severity": "HIGH",
     "summary": "Potential account compromise following repeated failed login attempts.",
-    "recommended_actions": ["Verify MFA status", "Review authentication logs", "Contact the employee"],
-    "missing_information": ["Employee travel status", "Device ownership", "MFA verification result"],
+    "recommended_actions": [
+        "Verify MFA status",
+        "Review authentication logs",
+        "Contact the employee",
+    ],
+    "missing_information": [
+        "Employee travel status",
+        "Device ownership",
+        "MFA verification result",
+    ],
 }
 
 
 # ---------- SecurityAlert ----------
+
 
 def test_entra_alert_is_accepted():
     alert = SecurityAlert.model_validate(ENTRA_ALERT)
@@ -35,7 +44,12 @@ def test_entra_alert_is_accepted():
 
 
 def test_alert_from_another_source_with_different_fields_is_accepted():
-    splunk = {"source": "Splunk", "event": "Unusual outbound traffic", "dest_ip": "203.0.113.9", "bytes_out": 98123}
+    splunk = {
+        "source": "Splunk",
+        "event": "Unusual outbound traffic",
+        "dest_ip": "203.0.113.9",
+        "bytes_out": 98123,
+    }
     SecurityAlert.model_validate(splunk)
 
 
@@ -51,9 +65,10 @@ def test_alert_rejects_blank_source():
         SecurityAlert.model_validate({**ENTRA_ALERT, "source": "   "})
 
 
-def test_alert_rejects_negative_failed_attempts():
+@pytest.mark.parametrize("failed_attempts", [-1, True, "17", None])
+def test_alert_rejects_invalid_failed_attempts(failed_attempts):
     with pytest.raises(ValidationError):
-        SecurityAlert.model_validate({**ENTRA_ALERT, "failed_attempts": -1})
+        SecurityAlert.model_validate({**ENTRA_ALERT, "failed_attempts": failed_attempts})
 
 
 def test_alert_rejects_oversized_string_field():
@@ -79,6 +94,7 @@ def test_alert_rejects_too_many_fields():
 
 # ---------- IncidentAnalysis (model output) ----------
 
+
 def test_good_analysis_is_accepted():
     analysis = IncidentAnalysis.model_validate(GOOD_ANALYSIS)
     assert analysis.severity is Severity.HIGH
@@ -87,6 +103,7 @@ def test_good_analysis_is_accepted():
 def test_analysis_parses_from_raw_json_text():
     # The model's reply arrives as raw JSON text.
     import json
+
     analysis = IncidentAnalysis.model_validate_json(json.dumps(GOOD_ANALYSIS))
     assert analysis.severity == "HIGH"
 
@@ -96,7 +113,9 @@ def test_analysis_rejects_unknown_severity():
         IncidentAnalysis.model_validate({**GOOD_ANALYSIS, "severity": "SEVERE"})
 
 
-@pytest.mark.parametrize("field", ["category", "severity", "summary", "recommended_actions", "missing_information"])
+@pytest.mark.parametrize(
+    "field", ["category", "severity", "summary", "recommended_actions", "missing_information"]
+)
 def test_analysis_requires_every_field(field):
     data = {k: v for k, v in GOOD_ANALYSIS.items() if k != field}
     with pytest.raises(ValidationError):
@@ -127,6 +146,7 @@ def test_analysis_rejects_fields_the_model_invented():
 
 # ---------- ChatRequest ----------
 
+
 def test_chat_request_is_accepted():
     req = ChatRequest(incident_id="inc-123", message="The employee is travelling.")
     assert req.message == "The employee is travelling."
@@ -141,3 +161,26 @@ def test_chat_request_rejects_empty_message(message):
 def test_chat_request_rejects_oversized_message():
     with pytest.raises(ValidationError):
         ChatRequest(incident_id="inc-123", message="x" * (settings.max_chat_message_chars + 1))
+
+
+@pytest.mark.parametrize("field", ["recommended_actions", "missing_information"])
+def test_analysis_rejects_blank_list_items(field):
+    with pytest.raises(ValidationError):
+        IncidentAnalysis.model_validate({**GOOD_ANALYSIS, field: ["Valid step", "   "]})
+
+
+@pytest.mark.parametrize("field", ["category", "summary"])
+def test_analysis_caps_string_length(field):
+    with pytest.raises(ValidationError):
+        IncidentAnalysis.model_validate({**GOOD_ANALYSIS, field: "x" * 100_000})
+
+
+def test_analysis_caps_list_item_length():
+    with pytest.raises(ValidationError):
+        IncidentAnalysis.model_validate({**GOOD_ANALYSIS, "recommended_actions": ["x" * 100_000]})
+
+
+@pytest.mark.parametrize("incident_id", ["../../etc/passwd", "inc 123", "x" * 65, "inc;123"])
+def test_chat_request_rejects_unsafe_incident_id(incident_id):
+    with pytest.raises(ValidationError):
+        ChatRequest(incident_id=incident_id, message="hello")

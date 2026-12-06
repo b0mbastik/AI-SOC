@@ -7,9 +7,16 @@ Every limit comes from app.config.settings; there are no magic numbers here.
 
 import json
 from enum import StrEnum
-from typing import Self
+from typing import Annotated, Self
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    field_validator,
+    model_validator,
+)
 
 from app.config import settings
 
@@ -35,15 +42,21 @@ class SecurityAlert(BaseModel):
 
     source: str = Field(min_length=1, max_length=settings.max_field_chars)
     event: str = Field(min_length=1, max_length=settings.max_field_chars)
+    failed_attempts: int | None = Field(default=None, ge=0, strict=True)
+
+    @field_validator("failed_attempts")
+    @classmethod
+    def validate_failed_attempts(cls, value: int | None) -> int:
+        if value is None:
+            raise ValueError("failed_attempts must be a non-negative integer")
+        return value
 
     @model_validator(mode="after")
     def validate_provider_fields(self) -> Self:
-        if len(type(self).model_fields) + len(self.__pydantic_extra__) > settings.max_alert_fields:
+        if len(self.model_fields_set) > settings.max_alert_fields:
             raise ValueError("Alert has too many fields")
 
         for name, value in self.__pydantic_extra__.items():
-            if name == "failed_attempts" and (type(value) is not int or value < 0):
-                raise ValueError("failed_attempts must be a non-negative integer")
             if isinstance(value, (dict, list)):
                 value = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
             if len(name) > settings.max_field_chars or (
@@ -51,6 +64,9 @@ class SecurityAlert(BaseModel):
             ):
                 raise ValueError(f"Alert field {name!r} exceeds the character limit")
         return self
+
+
+AnalysisText = Annotated[str, Field(min_length=1, max_length=settings.max_analysis_text_chars)]
 
 
 class IncidentAnalysis(BaseModel):
@@ -62,11 +78,13 @@ class IncidentAnalysis(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
 
-    category: str = Field(min_length=1)
+    category: AnalysisText
     severity: Severity = Field(strict=False)
-    summary: str = Field(min_length=1)
-    recommended_actions: list[str] = Field(min_length=1, max_length=settings.max_list_items)
-    missing_information: list[str] = Field(max_length=settings.max_list_items)
+    summary: AnalysisText
+    recommended_actions: list[AnalysisText] = Field(
+        min_length=1, max_length=settings.max_list_items
+    )
+    missing_information: list[AnalysisText] = Field(max_length=settings.max_list_items)
 
 
 class ChatRequest(BaseModel):
@@ -74,5 +92,7 @@ class ChatRequest(BaseModel):
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
-    incident_id: str = Field(min_length=1)
+    incident_id: str = Field(
+        min_length=1, max_length=settings.max_incident_id_chars, pattern=r"^[A-Za-z0-9_-]+$"
+    )
     message: str = Field(min_length=1, max_length=settings.max_chat_message_chars)
