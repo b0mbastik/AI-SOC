@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = 30.0
     llm_max_retries: int = 3  # transport failures (timeouts, 429, 5xx)
     max_repair_attempts: int = 1  # model replied, but with invalid JSON / schema
+    retry_after_seconds: int = 10  # Retry-After sent to clients when the provider rate-limits us
 
 
 settings = Settings()
