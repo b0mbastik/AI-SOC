@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     model: str = "claude-haiku-5-5"  # cheap + fast is right for triage while developing
 
     # --- Input limits (protect cost, latency and context window) ---
+    max_request_bytes: int = 64 * 1024  # whole HTTP body, checked before JSON parsing
     max_field_chars: int = 500  # any single string field in an alert
     max_alert_fields: int = 50  # total keys in an alert
     max_chat_message_chars: int = 4000  # one analyst follow-up message

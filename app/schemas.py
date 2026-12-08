@@ -96,3 +96,7 @@ class ChatRequest(BaseModel):
         min_length=1, max_length=settings.max_incident_id_chars, pattern=r"^[A-Za-z0-9_-]+$"
     )
     message: str = Field(min_length=1, max_length=settings.max_chat_message_chars)
+
+class AnalyseResponse(BaseModel):
+    incident_id: str
+    analysis: IncidentAnalysis
