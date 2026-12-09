@@ -7,14 +7,19 @@ output and submitted input are never returned to the client.
 import json
 import logging
 import re
+import time
+import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing, asynccontextmanager
 from typing import Annotated
+from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Path, Request, Response
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.analysis import AnalysisError, analyse_alert
 from app.config import settings
@@ -27,7 +32,9 @@ from app.llm.base import (
     LLMRefusalError,
     LLMTimeoutError,
 )
-from app.request_context import set_log_field
+from app.logging_utils import format_fields, pseudonymise
+from app.logging_utils import logger as request_logger
+from app.request_context import log_context, set_log_field, start_log_context
 from app.schemas import AnalyseResponse, ChatRequest, ChatResponse, SecurityAlert
 from app.store import (
     IncidentBusyError,
@@ -99,12 +106,55 @@ async def limit_request_size(
     return await call_next(request)
 
 
+@app.middleware("http")
+async def log_request(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+) -> Response:
+    enclosing_context = log_context.get()
+    token = log_context.set(enclosing_context)
+    context = start_log_context()
+    request.state.request_id = uuid4().hex
+    started = time.perf_counter()
+    try:
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            # ServerErrorMiddleware is outside user middleware, so handle failures here too.
+            response = await unexpected_error_handler(request, exc)
+        response.headers["X-Request-ID"] = request.state.request_id
+        analyst_id = request.headers.get("X-Analyst-ID", "")
+        route = request.scope.get("route")
+        request_logger.info(
+            "%s",
+            format_fields(
+                request_id=request.state.request_id,
+                method=request.method,
+                endpoint=getattr(route, "path", request.url.path),
+                status=response.status_code,
+                latency_ms=round((time.perf_counter() - started) * 1000, 2),
+                analyst=pseudonymise(analyst_id)
+                if ANALYST_ID_PATTERN.fullmatch(analyst_id)
+                else None,
+                incident_id=context.get("incident_id"),
+                error_class=context.get("error_class"),
+                provider_request_id=context.get("provider_request_id"),
+            ),
+        )
+        return response
+    finally:
+        # Preserve metadata for callers that explicitly supply an enclosing log context.
+        if enclosing_context is not None:
+            enclosing_context.update(context)
+        log_context.reset(token)
+
+
 # ---------- Error mapping ----------
 
 
 @app.exception_handler(RequestValidationError)
 async def validation_error_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
     """Like FastAPI's default 422, but without echoing the submitted input back."""
+    set_log_field("error_class", type(exc).__name__)
     errors = [
         {"loc": list(error["loc"]), "msg": error["msg"], "type": error["type"]}
         for error in exc.errors()
@@ -114,11 +164,13 @@ async def validation_error_handler(_: Request, exc: RequestValidationError) -> J
 
 @app.exception_handler(LLMTimeoutError)
 async def llm_timeout_handler(_: Request, __: LLMTimeoutError) -> JSONResponse:
+    set_log_field("error_class", type(__).__name__)
     return JSONResponse(status_code=504, content={"detail": LLM_TIMEOUT_DETAIL})
 
 
 @app.exception_handler(LLMRateLimitError)
 async def llm_rate_limit_handler(_: Request, __: LLMRateLimitError) -> JSONResponse:
+    set_log_field("error_class", type(__).__name__)
     return JSONResponse(
         status_code=503,
         content={"detail": LLM_RATE_LIMIT_DETAIL},
@@ -128,35 +180,58 @@ async def llm_rate_limit_handler(_: Request, __: LLMRateLimitError) -> JSONRespo
 
 @app.exception_handler(LLMError)
 async def llm_error_handler(_: Request, __: LLMError) -> JSONResponse:
+    set_log_field("error_class", type(__).__name__)
     return JSONResponse(status_code=502, content={"detail": LLM_ERROR_DETAIL})
 
 
 @app.exception_handler(AnalysisError)
 async def analysis_error_handler(_: Request, __: AnalysisError) -> JSONResponse:
+    set_log_field("error_class", type(__).__name__)
     return JSONResponse(status_code=502, content={"detail": INVALID_ANALYSIS_DETAIL})
 
 
 @app.exception_handler(LLMRefusalError)
 async def llm_refusal_handler(_: Request, __: LLMRefusalError) -> JSONResponse:
+    set_log_field("error_class", type(__).__name__)
     return JSONResponse(status_code=502, content={"detail": LLM_REFUSAL_DETAIL})
 
 
 @app.exception_handler(LLMOutputTruncatedError)
 async def llm_output_truncated_handler(_: Request, __: LLMOutputTruncatedError) -> JSONResponse:
+    set_log_field("error_class", type(__).__name__)
     return JSONResponse(status_code=502, content={"detail": INVALID_ANALYSIS_DETAIL})
 
 
 @app.exception_handler(IncidentNotFoundError)
 async def incident_not_found_handler(_: Request, __: IncidentNotFoundError) -> JSONResponse:
+    set_log_field("error_class", type(__).__name__)
     return JSONResponse(status_code=404, content={"detail": INCIDENT_NOT_FOUND_DETAIL})
 
 
 @app.exception_handler(IncidentBusyError)
 async def incident_busy_handler(_: Request, __: IncidentBusyError) -> JSONResponse:
+    set_log_field("error_class", type(__).__name__)
     return JSONResponse(
         status_code=409,
         content={"detail": "A turn is already in progress for this incident"},
     )
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_error_handler(request: Request, exc: StarletteHTTPException) -> Response:
+    set_log_field("error_class", type(exc).__name__)
+    return await http_exception_handler(request, exc)
+
+
+@app.exception_handler(Exception)
+async def unexpected_error_handler(_: Request, exc: Exception) -> JSONResponse:
+    set_log_field("error_class", type(exc).__name__)
+    # Source lines can contain literal secrets; retain only the frame locations.
+    frames = "".join(
+        frame.splitlines(keepends=True)[0] for frame in traceback.format_tb(exc.__traceback__)
+    )
+    request_logger.error("%s frames=%s", format_fields(error_class=type(exc).__name__), frames)
+    return JSONResponse(status_code=500, content={"detail": INTERNAL_ERROR_DETAIL})
 
 
 # ---------- Dependencies ----------
@@ -218,10 +293,11 @@ def _sse_event(event: str, data: dict) -> str:
 
 @app.post("/stream")
 async def stream(
-    analyst_id: AnalystId, body: ChatRequest, llm: LLM, store: Store
+    analyst_id: AnalystId, body: ChatRequest, llm: LLM, store: Store, request: Request = None
 ) -> StreamingResponse:
     set_log_field("incident_id", body.incident_id)
     lease = await store.begin_turn(analyst_id, body.incident_id)
+    context = log_context.get() or {}
 
     async def gen() -> AsyncIterator[str]:
         try:
@@ -231,7 +307,9 @@ async def stream(
                         yield _sse_event("delta", {"text": item.text})
                     else:
                         yield _sse_event("analysis", item.model_dump(mode="json"))
+            yield _sse_event("done", {})
         except Exception as exc:
+            set_log_field("error_class", type(exc).__name__)
             detail = next(
                 (
                     detail
@@ -242,7 +320,17 @@ async def stream(
             )
             yield _sse_event("error", {"detail": detail})
             return
-        yield _sse_event("done", {})
+        finally:
+            request_logger.info(
+                "%s",
+                format_fields(
+                    event="stream_end",
+                    request_id=request.state.request_id if request is not None else None,
+                    incident_id=context.get("incident_id"),
+                    error_class=context.get("error_class"),
+                    provider_request_id=context.get("provider_request_id"),
+                ),
+            )
 
     return StreamingResponse(
         gen(),
