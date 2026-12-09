@@ -15,7 +15,14 @@ from fastapi.responses import JSONResponse
 
 from app.analysis import AnalysisError, analyse_alert
 from app.config import settings
-from app.llm.base import LLMClient, LLMError, LLMRateLimitError, LLMTimeoutError
+from app.llm.base import (
+    LLMClient,
+    LLMError,
+    LLMOutputTruncatedError,
+    LLMRateLimitError,
+    LLMRefusalError,
+    LLMTimeoutError,
+)
 from app.schemas import AnalyseResponse, SecurityAlert
 
 ANALYST_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -78,6 +85,20 @@ async def llm_error_handler(_: Request, __: LLMError) -> JSONResponse:
 
 @app.exception_handler(AnalysisError)
 async def analysis_error_handler(_: Request, __: AnalysisError) -> JSONResponse:
+    return JSONResponse(
+        status_code=502, content={"detail": "The analysis model returned an invalid response"}
+    )
+
+
+@app.exception_handler(LLMRefusalError)
+async def llm_refusal_handler(_: Request, __: LLMRefusalError) -> JSONResponse:
+    return JSONResponse(
+        status_code=502, content={"detail": "The analysis model declined to answer"}
+    )
+
+
+@app.exception_handler(LLMOutputTruncatedError)
+async def llm_output_truncated_handler(_: Request, __: LLMOutputTruncatedError) -> JSONResponse:
     return JSONResponse(
         status_code=502, content={"detail": "The analysis model returned an invalid response"}
     )

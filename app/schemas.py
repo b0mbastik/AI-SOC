@@ -62,7 +62,7 @@ class SecurityAlert(BaseModel):
             if len(name) > settings.max_field_chars or (
                 isinstance(value, str) and len(value) > settings.max_field_chars
             ):
-                raise ValueError(f"Alert field {name!r} exceeds the character limit")
+                raise ValueError("An alert field exceeds the character limit")
         return self
 
 
