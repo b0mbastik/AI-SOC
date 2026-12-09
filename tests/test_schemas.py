@@ -84,6 +84,16 @@ def test_alert_rejects_oversized_extra_field():
         SecurityAlert.model_validate({**ENTRA_ALERT, "notes": huge})
 
 
+def test_oversized_extra_field_name_is_not_echoed_in_error_message():
+    name = "PRIVATE-FIELD-" + "x" * settings.max_field_chars
+    with pytest.raises(ValidationError) as exc_info:
+        SecurityAlert.model_validate({**ENTRA_ALERT, name: "value"})
+    errors = exc_info.value.errors(include_input=False, include_context=False)
+    assert len(errors) == 1
+    assert errors[0]["msg"] == "Value error, An alert field exceeds the character limit"
+    assert name not in errors[0]["msg"]
+
+
 def test_alert_rejects_too_many_fields():
     data = dict(ENTRA_ALERT)
     for i in range(settings.max_alert_fields):

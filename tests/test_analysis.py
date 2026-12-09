@@ -6,7 +6,13 @@ import pytest
 
 from app.analysis import AnalysisError, analyse_alert
 from app.config import settings
-from app.llm.base import LLMRateLimitError, LLMTimeoutError
+from app.llm.base import (
+    LLMError,
+    LLMOutputTruncatedError,
+    LLMRateLimitError,
+    LLMRefusalError,
+    LLMTimeoutError,
+)
 from app.llm.fake import FakeLLM
 from app.prompts import SYSTEM_PROMPT, render_alert
 from app.schemas import IncidentAnalysis, SecurityAlert, Severity
@@ -98,7 +104,40 @@ async def test_error_does_not_leak_model_output():
     assert "sk-live-123" not in str(exc_info.value)
 
 
-@pytest.mark.parametrize("error", [LLMTimeoutError("slow"), LLMRateLimitError("429")])
+async def test_truncated_output_is_repaired_without_an_assistant_message():
+    fake = FakeLLM([LLMOutputTruncatedError("private provider details"), GOOD_JSON])
+    result = await analyse_alert(fake, ALERT)
+    assert result.severity is Severity.HIGH
+    assert len(fake.calls) == 2
+    messages = fake.calls[1][1]
+    assert [message["role"] for message in messages] == ["user", "user"]
+    assert messages[0]["content"] == render_alert(ALERT)
+    feedback = messages[1]["content"]
+    assert "cut off" in feedback
+    assert "complete JSON" in feedback
+    assert "concisely" in feedback
+    assert "private provider details" not in feedback
+
+
+async def test_repeated_truncation_exhausts_repair_attempts():
+    attempts = 1 + settings.max_repair_attempts
+    fake = FakeLLM([LLMOutputTruncatedError("private provider details")] * attempts)
+    with pytest.raises(AnalysisError) as exc_info:
+        await analyse_alert(fake, ALERT)
+    assert len(fake.calls) == attempts
+    assert all(message["role"] == "user" for _, messages in fake.calls for message in messages)
+    assert "private provider details" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        LLMTimeoutError("slow"),
+        LLMRateLimitError("429"),
+        LLMError("failure"),
+        LLMRefusalError("refused"),
+    ],
+)
 async def test_transport_errors_propagate_without_repair(error):
     fake = FakeLLM([error, GOOD_JSON])
     with pytest.raises(type(error)):

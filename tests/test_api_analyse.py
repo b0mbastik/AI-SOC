@@ -9,7 +9,13 @@ import httpx
 import pytest
 
 from app.config import settings
-from app.llm.base import LLMError, LLMRateLimitError, LLMTimeoutError
+from app.llm.base import (
+    LLMError,
+    LLMOutputTruncatedError,
+    LLMRateLimitError,
+    LLMRefusalError,
+    LLMTimeoutError,
+)
 from app.llm.fake import FakeLLM
 from app.main import app, get_llm
 from app.prompts import render_alert
@@ -131,6 +137,33 @@ def test_rate_limit_tells_the_client_when_to_retry(client_with):
     )
     assert response.status_code == 503
     assert int(response.headers["Retry-After"]) > 0
+
+
+def test_model_refusal_is_502_with_generic_detail(client_with):
+    fake = FakeLLM([LLMRefusalError("private refusal details")])
+    response = client_with(fake).post("/analyse", json=ENTRA_ALERT, headers=ANALYST_HEADERS)
+    assert response.status_code == 502
+    assert response.json() == {"detail": "The analysis model declined to answer"}
+    assert len(fake.calls) == 1
+
+
+def test_repeated_truncation_is_502_with_invalid_response_detail(client_with):
+    attempts = 1 + settings.max_repair_attempts
+    fake = FakeLLM([LLMOutputTruncatedError("private truncation details")] * attempts)
+    response = client_with(fake).post("/analyse", json=ENTRA_ALERT, headers=ANALYST_HEADERS)
+    assert response.status_code == 502
+    assert response.json() == {"detail": "The analysis model returned an invalid response"}
+    assert len(fake.calls) == attempts
+
+
+def test_unhandled_truncation_maps_to_invalid_response(client_with, monkeypatch):
+    async def truncated_analysis(llm, alert):
+        raise LLMOutputTruncatedError("private truncation details")
+
+    monkeypatch.setattr("app.main.analyse_alert", truncated_analysis)
+    response = client_with(FakeLLM([])).post("/analyse", json=ENTRA_ALERT, headers=ANALYST_HEADERS)
+    assert response.status_code == 502
+    assert response.json() == {"detail": "The analysis model returned an invalid response"}
 
 
 def test_unexpected_errors_are_500_without_internals(client_with):

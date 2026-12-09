@@ -3,7 +3,7 @@
 from pydantic import ValidationError
 
 from app.config import settings
-from app.llm.base import LLMClient, Message
+from app.llm.base import LLMClient, LLMOutputTruncatedError, Message
 from app.prompts import SYSTEM_PROMPT, render_alert
 from app.schemas import IncidentAnalysis, SecurityAlert
 
@@ -15,14 +15,25 @@ class AnalysisError(Exception):
 async def analyse_alert(llm: LLMClient, alert: SecurityAlert) -> IncidentAnalysis:
     """Return a validated IncidentAnalysis for the alert.
 
-    Invalid model output (bad JSON or wrong schema) is sent back to the model for correction,
+    Invalid model output (bad JSON, wrong schema or truncation) is retried for correction,
     up to settings.max_repair_attempts times, after which AnalysisError is raised.
-    Provider failures (LLMError) are not retried here and propagate to the caller.
+    Other LLMErrors are not retried here and propagate to the caller.
     """
     messages: list[Message] = [{"role": "user", "content": render_alert(alert)}]
 
     for attempt in range(settings.max_repair_attempts + 1):
-        raw = await llm.complete(system=SYSTEM_PROMPT, messages=messages)
+        try:
+            raw = await llm.complete(system=SYSTEM_PROMPT, messages=messages)
+        except LLMOutputTruncatedError:
+            if attempt == settings.max_repair_attempts:
+                break
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "The previous reply was cut off. Return only the complete JSON, more concisely.",
+                }
+            )
+            continue
 
         candidate = raw.strip()
         lines = candidate.splitlines()

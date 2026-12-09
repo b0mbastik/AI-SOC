@@ -26,6 +26,14 @@ class LLMRateLimitError(LLMError):
     pass
 
 
+class LLMRefusalError(LLMError):
+    """The model refused to answer."""
+
+
+class LLMOutputTruncatedError(LLMError):
+    """Output stopped at max_tokens; treat it as invalid output, not a provider failure."""
+
+
 class LLMClient(Protocol):
     async def complete(self, system: str, messages: list[Message]) -> str:
         """Return the model's full text reply."""
