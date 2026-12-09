@@ -4,15 +4,17 @@ Error contract: every error body is {"detail": ...} with a generic message. Exce
 output and submitted input are never returned to the client.
 """
 
+import json
 import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Path, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.background import BackgroundTask
 
 from app.analysis import AnalysisError, analyse_alert
 from app.config import settings
@@ -33,9 +35,25 @@ from app.store import (
     IncidentStore,
     InMemoryIncidentStore,
 )
-from app.turn import complete_turn
+from app.turn import TurnDelta, complete_turn, run_turn
 
 ANALYST_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
+LLM_TIMEOUT_DETAIL = "The analysis model timed out"
+LLM_RATE_LIMIT_DETAIL = "The analysis model is busy, retry later"
+LLM_ERROR_DETAIL = "The analysis model failed"
+LLM_REFUSAL_DETAIL = "The analysis model declined to answer"
+INVALID_ANALYSIS_DETAIL = "The analysis model returned an invalid response"
+INCIDENT_NOT_FOUND_DETAIL = "Incident not found"
+INTERNAL_ERROR_DETAIL = "Internal server error"
+STREAM_ERROR_DETAILS = {
+    LLMTimeoutError: LLM_TIMEOUT_DETAIL,
+    LLMRateLimitError: LLM_RATE_LIMIT_DETAIL,
+    LLMRefusalError: LLM_REFUSAL_DETAIL,
+    LLMOutputTruncatedError: INVALID_ANALYSIS_DETAIL,
+    LLMError: LLM_ERROR_DETAIL,
+    AnalysisError: INVALID_ANALYSIS_DETAIL,
+    IncidentNotFoundError: INCIDENT_NOT_FOUND_DETAIL,
+}
 logger = logging.getLogger(__name__)
 
 
@@ -96,47 +114,41 @@ async def validation_error_handler(_: Request, exc: RequestValidationError) -> J
 
 @app.exception_handler(LLMTimeoutError)
 async def llm_timeout_handler(_: Request, __: LLMTimeoutError) -> JSONResponse:
-    return JSONResponse(status_code=504, content={"detail": "The analysis model timed out"})
+    return JSONResponse(status_code=504, content={"detail": LLM_TIMEOUT_DETAIL})
 
 
 @app.exception_handler(LLMRateLimitError)
 async def llm_rate_limit_handler(_: Request, __: LLMRateLimitError) -> JSONResponse:
     return JSONResponse(
         status_code=503,
-        content={"detail": "The analysis model is busy, retry later"},
+        content={"detail": LLM_RATE_LIMIT_DETAIL},
         headers={"Retry-After": str(settings.retry_after_seconds)},
     )
 
 
 @app.exception_handler(LLMError)
 async def llm_error_handler(_: Request, __: LLMError) -> JSONResponse:
-    return JSONResponse(status_code=502, content={"detail": "The analysis model failed"})
+    return JSONResponse(status_code=502, content={"detail": LLM_ERROR_DETAIL})
 
 
 @app.exception_handler(AnalysisError)
 async def analysis_error_handler(_: Request, __: AnalysisError) -> JSONResponse:
-    return JSONResponse(
-        status_code=502, content={"detail": "The analysis model returned an invalid response"}
-    )
+    return JSONResponse(status_code=502, content={"detail": INVALID_ANALYSIS_DETAIL})
 
 
 @app.exception_handler(LLMRefusalError)
 async def llm_refusal_handler(_: Request, __: LLMRefusalError) -> JSONResponse:
-    return JSONResponse(
-        status_code=502, content={"detail": "The analysis model declined to answer"}
-    )
+    return JSONResponse(status_code=502, content={"detail": LLM_REFUSAL_DETAIL})
 
 
 @app.exception_handler(LLMOutputTruncatedError)
 async def llm_output_truncated_handler(_: Request, __: LLMOutputTruncatedError) -> JSONResponse:
-    return JSONResponse(
-        status_code=502, content={"detail": "The analysis model returned an invalid response"}
-    )
+    return JSONResponse(status_code=502, content={"detail": INVALID_ANALYSIS_DETAIL})
 
 
 @app.exception_handler(IncidentNotFoundError)
 async def incident_not_found_handler(_: Request, __: IncidentNotFoundError) -> JSONResponse:
-    return JSONResponse(status_code=404, content={"detail": "Incident not found"})
+    return JSONResponse(status_code=404, content={"detail": INCIDENT_NOT_FOUND_DETAIL})
 
 
 @app.exception_handler(IncidentBusyError)
@@ -198,6 +210,46 @@ async def chat(analyst_id: AnalystId, body: ChatRequest, llm: LLM, store: Store)
     set_log_field("incident_id", body.incident_id)
     lease = await store.begin_turn(analyst_id, body.incident_id)
     return await complete_turn(llm, store, lease, body.message)
+
+
+def _sse_event(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
+
+
+@app.post("/stream")
+async def stream(
+    analyst_id: AnalystId, body: ChatRequest, llm: LLM, store: Store
+) -> StreamingResponse:
+    set_log_field("incident_id", body.incident_id)
+    lease = await store.begin_turn(analyst_id, body.incident_id)
+
+    async def gen() -> AsyncIterator[str]:
+        try:
+            async with aclosing(run_turn(llm, store, lease, body.message)) as turn:
+                async for item in turn:
+                    if isinstance(item, TurnDelta):
+                        yield _sse_event("delta", {"text": item.text})
+                    else:
+                        yield _sse_event("analysis", item.model_dump(mode="json"))
+        except Exception as exc:
+            detail = next(
+                (
+                    detail
+                    for error, detail in STREAM_ERROR_DETAILS.items()
+                    if isinstance(exc, error)
+                ),
+                INTERNAL_ERROR_DETAIL,
+            )
+            yield _sse_event("error", {"detail": detail})
+            return
+        yield _sse_event("done", {})
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        background=BackgroundTask(lease.release),
+    )
 
 
 @app.delete("/history", status_code=204)
