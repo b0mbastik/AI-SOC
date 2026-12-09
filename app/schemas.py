@@ -103,3 +103,23 @@ class AnalyseResponse(BaseModel):
 
     incident_id: str
     analysis: IncidentAnalysis
+
+
+class ChatAssessment(BaseModel):
+    """Model assessment with reasoning naming which evidence changed it and why, or why not."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    reasoning: AnalysisText
+    analysis: IncidentAnalysis
+
+
+class ChatResponse(BaseModel):
+    """previous_severity and severity_changed are computed by the server, never taken from the model."""
+
+    incident_id: str
+    answer: str = Field(max_length=settings.max_answer_chars)
+    reasoning: str
+    previous_severity: Severity
+    severity_changed: bool
+    analysis: IncidentAnalysis
