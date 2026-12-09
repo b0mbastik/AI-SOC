@@ -5,11 +5,10 @@ output and submitted input are never returned to the client.
 """
 
 import re
-import uuid
 from collections.abc import Awaitable, Callable
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Path, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
@@ -23,11 +22,20 @@ from app.llm.base import (
     LLMRefusalError,
     LLMTimeoutError,
 )
-from app.schemas import AnalyseResponse, SecurityAlert
+from app.request_context import set_log_field
+from app.schemas import AnalyseResponse, ChatRequest, ChatResponse, SecurityAlert
+from app.store import (
+    IncidentBusyError,
+    IncidentNotFoundError,
+    IncidentStore,
+    InMemoryIncidentStore,
+)
+from app.turn import complete_turn
 
 ANALYST_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 app = FastAPI(title="AI-SOC")
+_store = InMemoryIncidentStore()
 
 
 # ---------- Request size limit ----------
@@ -104,12 +112,30 @@ async def llm_output_truncated_handler(_: Request, __: LLMOutputTruncatedError) 
     )
 
 
+@app.exception_handler(IncidentNotFoundError)
+async def incident_not_found_handler(_: Request, __: IncidentNotFoundError) -> JSONResponse:
+    return JSONResponse(status_code=404, content={"detail": "Incident not found"})
+
+
+@app.exception_handler(IncidentBusyError)
+async def incident_busy_handler(_: Request, __: IncidentBusyError) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content={"detail": "A turn is already in progress for this incident"},
+    )
+
+
 # ---------- Dependencies ----------
 
 
 def get_llm() -> LLMClient:
     """Provide the LLM client. Tests replace this through app.dependency_overrides."""
     raise NotImplementedError("No LLM provider is configured")
+
+
+def get_store() -> IncidentStore:
+    """Provide the shared incident store; tests override it with a fresh store."""
+    return _store
 
 
 def get_analyst_id(x_analyst_id: Annotated[str | None, Header()] = None) -> str:
@@ -125,13 +151,45 @@ def get_analyst_id(x_analyst_id: Annotated[str | None, Header()] = None) -> str:
 
 AnalystId = Annotated[str, Depends(get_analyst_id)]
 LLM = Annotated[LLMClient, Depends(get_llm)]
+Store = Annotated[IncidentStore, Depends(get_store)]
 
 
 # ---------- Endpoints ----------
 
 
 @app.post("/analyse", response_model=AnalyseResponse)
-async def analyse(analyst_id: AnalystId, alert: SecurityAlert, llm: LLM) -> AnalyseResponse:
+async def analyse(
+    analyst_id: AnalystId, alert: SecurityAlert, llm: LLM, store: Store
+) -> AnalyseResponse:
     """Analyse a security alert and open a new incident."""
     analysis = await analyse_alert(llm, alert)
-    return AnalyseResponse(incident_id=uuid.uuid4().hex, analysis=analysis)
+    incident_id = await store.create(analyst_id, alert, analysis)
+    set_log_field("incident_id", incident_id)
+    return AnalyseResponse(incident_id=incident_id, analysis=analysis)
+
+
+@app.post("/chat", response_model=ChatResponse)
+async def chat(analyst_id: AnalystId, body: ChatRequest, llm: LLM, store: Store) -> ChatResponse:
+    set_log_field("incident_id", body.incident_id)
+    lease = await store.begin_turn(analyst_id, body.incident_id)
+    return await complete_turn(llm, store, lease, body.message)
+
+
+@app.delete("/history", status_code=204)
+async def delete_history(analyst_id: AnalystId, store: Store) -> Response:
+    await store.delete_all(analyst_id)
+    return Response(status_code=204)
+
+
+@app.delete("/history/{incident_id}", status_code=204)
+async def delete_incident(
+    analyst_id: AnalystId,
+    incident_id: Annotated[
+        str,
+        Path(min_length=1, max_length=settings.max_incident_id_chars, pattern=r"^[A-Za-z0-9_-]+$"),
+    ],
+    store: Store,
+) -> Response:
+    set_log_field("incident_id", incident_id)
+    await store.delete(analyst_id, incident_id)
+    return Response(status_code=204)
