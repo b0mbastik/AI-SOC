@@ -4,8 +4,10 @@ Error contract: every error body is {"detail": ...} with a generic message. Exce
 output and submitted input are never returned to the client.
 """
 
+import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Path, Request, Response
@@ -14,6 +16,7 @@ from fastapi.responses import JSONResponse
 
 from app.analysis import AnalysisError, analyse_alert
 from app.config import settings
+from app.llm.anthropic import AnthropicLLM
 from app.llm.base import (
     LLMClient,
     LLMError,
@@ -33,8 +36,27 @@ from app.store import (
 from app.turn import complete_turn
 
 ANALYST_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
+logger = logging.getLogger(__name__)
 
-app = FastAPI(title="AI-SOC")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    app.state.llm = None
+    try:
+        app.state.llm = AnthropicLLM.from_settings()
+    except Exception as exc:
+        logger.warning("%s", type(exc).__name__)
+    try:
+        yield
+    finally:
+        try:
+            if app.state.llm is not None:
+                await app.state.llm.aclose()
+        finally:
+            app.state.llm = None
+
+
+app = FastAPI(title="AI-SOC", lifespan=lifespan)
 _store = InMemoryIncidentStore()
 
 
@@ -128,9 +150,12 @@ async def incident_busy_handler(_: Request, __: IncidentBusyError) -> JSONRespon
 # ---------- Dependencies ----------
 
 
-def get_llm() -> LLMClient:
+def get_llm(request: Request) -> LLMClient:
     """Provide the LLM client. Tests replace this through app.dependency_overrides."""
-    raise NotImplementedError("No LLM provider is configured")
+    llm = getattr(request.app.state, "llm", None)
+    if llm is None:
+        raise HTTPException(status_code=503, detail="The analysis model is not configured")
+    return llm
 
 
 def get_store() -> IncidentStore:
