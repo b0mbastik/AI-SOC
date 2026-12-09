@@ -1,5 +1,6 @@
 """Shared fixtures for API tests."""
 
+import os
 import socket
 from collections.abc import Callable, Iterator
 from ipaddress import ip_address
@@ -14,9 +15,20 @@ from app.store import InMemoryIncidentStore
 ANALYST_HEADERS = {"X-Analyst-ID": "analyst-1"}
 
 
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    if os.environ.get("SOC_RUN_LIVE") == "1":
+        return
+    skip_live = pytest.mark.skip(reason="Set SOC_RUN_LIVE=1 to run paid live model tests")
+    for item in items:
+        if item.get_closest_marker("live") is not None:
+            item.add_marker(skip_live)
+
+
 @pytest.fixture(autouse=True)
-def disable_network(monkeypatch: pytest.MonkeyPatch) -> None:
+def disable_network(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
     """Allow only loopback and Unix socket connections in tests."""
+    if request.node.get_closest_marker("live") is not None:
+        return
     original_connect = socket.socket.connect
     original_connect_ex = socket.socket.connect_ex
     original_create_connection = socket.create_connection
